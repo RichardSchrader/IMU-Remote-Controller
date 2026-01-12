@@ -1,0 +1,304 @@
+
+#include "MPU9250.h"
+#include "Kalman.h"
+
+/* ------------------------------
+---- PPM ENCODER DEFINITIONS ----
+-------------------------------*/
+#define CHANNEL_NUMBER 8  //set the number of chanels
+#define CHANNEL_DEFAULT_VALUE 1500  //set the default servo value
+#define FRAME_LENGTH 22500  //set the PPM frame length in microseconds (1ms = 1000µs)
+#define PULSE_LENGTH 300  //set the pulse length
+#define PPM_ON_STATE            0              //set polarity of the pulses: 1 is positive, 0 is negative
+#define PPM_SIG_PIN             4              //set PPM signal output pin on Arduino
+#define ARM_SIG_PIN             3             //set ARM signal switch input on Arduino
+#define THROTTLE_SIG_PIN        15             //set THROTTLE signal POT input on Arduino
+#define DEAD_ZONE_ANGLE         10             //set dead zone angle
+#define MAX_PWM_VALUE           2000
+#define MIN_PWM_VALUE           1000
+#define ROLL_CHANNEL            0
+#define PITCH_CHANNEL           1
+#define THROTTLE_CHANNEL        2
+#define YAW_CHANNEL             3
+#define ARM_CHANNEL             4
+#define AUX2_CHANNEL            5
+#define AUX3_CHANNEL            6
+#define AUX4_CHANNEL            7
+#define THROTTLE_GAIN           100
+#define PITCH_GAIN              -50
+#define ROLL_GAIN               50
+#define YAW_GAIN                -50
+
+#define DEBUG_LED_PIN           9
+
+/* ------------------------------
+----  PPM ENCODER VARIABLES  ----
+-------------------------------*/
+int16_t accelCount[3];           // Stores the 16-bit signed accelerometer sensor output
+float accel_x, accel_y, accel_z;                // Stores the real accel value in g's
+int16_t gyroCount[3];            // Stores the 16-bit signed gyro sensor output
+float gyro_x, gyro_y, gyro_z;                // Stores the real gyro value in degrees per seconds
+float gyroBias[3], accelBias[3]; // Bias corrections for gyro and accelerometer
+int16_t tempCount;               // Stores the internal chip temperature sensor output 
+float tempCelcius;               // Scaled temperature in degrees Celsius
+float SelfTest[6];               // Gyro and accelerometer self-test sensor output
+int ppm[CHANNEL_NUMBER];
+int throttlePWM = MIN_PWM_VALUE;
+int pitchPWM = CHANNEL_DEFAULT_VALUE;
+int rollPWM = CHANNEL_DEFAULT_VALUE;
+int yawPWM = CHANNEL_DEFAULT_VALUE;
+float aRes, gRes; // scale resolutions per LSB for the sensors
+float gx_angle = 0, gy_angle = 0, gz_angle = 0;
+float ax_angle = 0, ay_angle = 0, az_angle = 0;
+float ax_angle0 = 0, ay_angle0 = 0, az_angle0 = 0;
+float x_angle = 0, y_angle = 0, z_angle = 0;
+
+int start_flag = 1;
+unsigned long deltaCount = 0;
+float deltaT = 0;
+float count1 = 0;
+
+MPU9250 mpu;
+Kalman kalmanX; // Create the Kalman instances
+Kalman kalmanY;
+Kalman kalmanZ;
+   
+void setup()
+{
+
+  //initiallize default ppm values
+  for(int i=0; i<CHANNEL_NUMBER; i++){
+      ppm[i]= CHANNEL_DEFAULT_VALUE;
+  }
+  
+  pinMode(ARM_SIG_PIN, INPUT);
+  pinMode(THROTTLE_SIG_PIN, INPUT);
+
+  pinMode(PPM_SIG_PIN, OUTPUT);
+  digitalWrite(PPM_SIG_PIN, !PPM_ON_STATE);  //set the PPM signal pin to the default state (off)
+
+  pinMode(DEBUG_LED_PIN, OUTPUT);
+  
+  digitalWrite(DEBUG_LED_PIN, HIGH);
+  
+  Wire.begin();
+  
+  Serial.begin(115200);
+  
+  Serial.println("MPU9255");
+  Serial.println("9-DOF 16-bit");
+  Serial.println("motion sensor");
+  Serial.println("60 ug LSB");
+ 
+   // Read the WHO_AM_I register, this is a good test of communication
+  uint8_t c = mpu.readByte(MPU9250_ADDRESS, WHO_AM_I_MPU9255);  // Read WHO_AM_I register for MPU-9255
+  Serial.print("I AM ");
+  Serial.print(c, HEX);  
+  Serial.print(" I Should Be ");
+  Serial.println(0x73, HEX); 
+
+  if (c == 0x73) // WHO_AM_I should always be 0x73
+  {  
+    Serial.println("MPU9255 is online...");
+    
+    mpu.SelfTest(SelfTest); // Start by performing self test and reporting values
+    Serial.print("x-axis self test: acceleration trim within : "); Serial.print(SelfTest[0],1); Serial.println("% of factory value");
+    Serial.print("y-axis self test: acceleration trim within : "); Serial.print(SelfTest[1],1); Serial.println("% of factory value");
+    Serial.print("z-axis self test: acceleration trim within : "); Serial.print(SelfTest[2],1); Serial.println("% of factory value");
+    Serial.print("x-axis self test: gyration trim within : "); Serial.print(SelfTest[3],1); Serial.println("% of factory value");
+    Serial.print("y-axis self test: gyration trim within : "); Serial.print(SelfTest[4],1); Serial.println("% of factory value");
+    Serial.print("z-axis self test: gyration trim within : "); Serial.print(SelfTest[5],1); Serial.println("% of factory value");
+
+    if(SelfTest[0] < 1.0f && SelfTest[1] < 1.0f && SelfTest[2] < 1.0f && SelfTest[3] < 1.0f && SelfTest[4] < 1.0f && SelfTest[5] < 1.0f) {
+    Serial.println("Pass Selftest!");  
+    
+    mpu.calibrateMPU9255(gyroBias, accelBias); // Calibrate gyro and accelerometers, load biases in bias registers  
+    mpu.initMPU9255();// Serial.println("MPU9255 initialized for active data mode...."); // Initialize device for active mode read of acclerometer, gyroscope, and temperature
+
+   }
+   else
+   {
+    Serial.print("Could not connect to MPU9255: 0x");
+    Serial.println(c, HEX);
+    while(1) ; // Loop forever if communication doesn't happen
+   }
+  }
+
+  TCCR1A = 0; // set entire TCCR1 register to 0
+  TCCR1B = 0;
+  
+  OCR1A = 0;  // compare match register, change this
+  TCCR1B |= (1 << WGM12);  // turn on CTC mode
+  TCCR1B |= (1 << CS11);  // 8 prescaler: 0,5 microseconds at 16mhz
+  TIMSK1 |= (1 << OCIE1A); // enable timer compare interrupt
+  interrupts();
+}
+
+void loop()
+{
+
+  throttlePWM = 1000 + analogRead(THROTTLE_SIG_PIN) * THROTTLE_GAIN / 100;
+
+  if(throttlePWM < MIN_PWM_VALUE){
+    throttlePWM = MIN_PWM_VALUE;
+  }
+  if(throttlePWM > MAX_PWM_VALUE){
+    throttlePWM = MAX_PWM_VALUE;
+  }
+  ppm[THROTTLE_CHANNEL] = throttlePWM;
+   
+  ppm[ARM_CHANNEL] = (digitalRead(ARM_SIG_PIN)?2000:1000);
+
+  if(x_angle < -DEAD_ZONE_ANGLE)
+  { 
+    pitchPWM = 1500 + 25 * (x_angle + DEAD_ZONE_ANGLE) * PITCH_GAIN / 100;
+    if(pitchPWM < MIN_PWM_VALUE){
+      pitchPWM = MIN_PWM_VALUE;
+    }
+  }
+  if(x_angle > DEAD_ZONE_ANGLE)
+  {
+    pitchPWM = 1500 + 25 * (x_angle - DEAD_ZONE_ANGLE) * PITCH_GAIN / 100;
+    if(pitchPWM > MAX_PWM_VALUE){
+      pitchPWM = MAX_PWM_VALUE;
+    }
+  }
+  ppm[PITCH_CHANNEL] = pitchPWM;
+  
+
+  if(y_angle < -DEAD_ZONE_ANGLE)
+  {
+   rollPWM = 1500 + 25 * (y_angle + DEAD_ZONE_ANGLE) * ROLL_GAIN / 100;
+   if(rollPWM < MIN_PWM_VALUE){
+    rollPWM = MIN_PWM_VALUE;
+   }
+  }
+  if(y_angle > DEAD_ZONE_ANGLE)
+  {
+    rollPWM = 1500 + 25 * (y_angle - DEAD_ZONE_ANGLE) * ROLL_GAIN / 100;
+    if(rollPWM > MAX_PWM_VALUE){
+      rollPWM = MAX_PWM_VALUE;
+    }
+  }
+  ppm[ROLL_CHANNEL] = rollPWM;
+
+  if(z_angle < -DEAD_ZONE_ANGLE)
+  {
+    yawPWM = 1500 + 25 * (z_angle + DEAD_ZONE_ANGLE) * YAW_GAIN / 100;
+    if(yawPWM < MIN_PWM_VALUE){
+      yawPWM = MIN_PWM_VALUE;
+    }
+  }
+  if(z_angle > DEAD_ZONE_ANGLE)
+  {
+    yawPWM = 1500 + 25 * (z_angle - DEAD_ZONE_ANGLE) * YAW_GAIN / 100;
+    if(yawPWM > MAX_PWM_VALUE){
+      yawPWM = MAX_PWM_VALUE;
+    }
+  }
+  ppm[YAW_CHANNEL] = yawPWM;
+
+    mpu.readAccelData(accelCount);  // Read the x/y/z adc values
+    aRes=mpu.getAres();
+    
+    // Now we'll calculate the accleration value into actual g's
+    accel_x = (float)accelCount[0]*aRes;
+    accel_y = (float)accelCount[1]*aRes;  
+    accel_z = (float)accelCount[2]*aRes; 
+   
+    mpu.readGyroData(gyroCount);  // Read the x/y/z adc values
+    gRes=mpu.getGres();
+ 
+    // Calculate the gyro value into actual degrees per second
+    gyro_x = (float)gyroCount[0]*gRes;
+    gyro_y = (float)gyroCount[1]*gRes; 
+    gyro_z = (float)gyroCount[2]*gRes;
+
+    tempCount = mpu.readTempData();  // Read the x/y/z adc values
+    tempCelcius = ((float) tempCount) / 333.87 + 21.0; // Temperature in degrees Centigrade
+
+    // Calculate gyro angles
+    
+    deltaT = (float)deltaCount/2000000UL;
+    deltaCount = 0;
+
+    gx_angle += gyro_x * deltaT;
+    gy_angle += gyro_y * deltaT;
+    gz_angle += gyro_z * deltaT;
+
+    // Calculate accelerometer angles
+
+    if(start_flag==1)
+    {
+      ax_angle0 = (180/3.141592) * atan2(accel_y,sqrt(square(accel_x)+square(accel_z)));
+      ay_angle0 = (180/3.141592) * atan2(accel_x,accel_z);     
+      az_angle0 = (180/3.141592) * atan2(sqrt(square(accel_x)+square(accel_y)),accel_z);
+      start_flag = 0;
+    }
+
+    ax_angle = (180/3.141592) * atan2(accel_y,sqrt(square(accel_x)+square(accel_z))) - ax_angle0;
+    ay_angle = ay_angle0 - (180/3.141592) * atan2(accel_x,accel_z);
+    az_angle = az_angle0 - (180/3.141592) * atan2(sqrt(square(accel_x)+square(accel_y)),accel_z);
+    
+    x_angle = kalmanX.getAngle(ax_angle, gyro_x, deltaT);
+    y_angle = kalmanY.getAngle(ay_angle, gyro_y, deltaT);
+    z_angle = 0.2 * az_angle + 0.8 * gz_angle;
+
+  
+    // Print acceleration values in g!
+    Serial.print("X-acceleration: "); Serial.print(accel_x); Serial.print(" g "); Serial.print(" X-Offset: "); Serial.print(accelBias[0]); Serial.print("  X-acc angle: "); Serial.println(ax_angle,1);
+    Serial.print("Y-acceleration: "); Serial.print(accel_y); Serial.print(" g "); Serial.print(" Y-Offset: "); Serial.print(accelBias[1]); Serial.print("  Y-acc angle: "); Serial.println(ay_angle,1);
+    Serial.print("Z-acceleration: "); Serial.print(accel_z); Serial.print(" g "); Serial.print(" Z-Offset: "); Serial.print(accelBias[2]); Serial.print("  Z-acc angle: "); Serial.println(az_angle,1);
+
+    Serial.print("Modulo: "); Serial.println(sqrt(accel_x*accel_x+accel_y*accel_y+accel_z*accel_z));
+ 
+    // Print gyro values in degree/sec
+    Serial.print("X-gyro rate: "); Serial.print(gyro_x, 1); Serial.print(" degrees/sec "); Serial.print(" X-Bias: "); Serial.print(gyroBias[0]); Serial.print("  X-gryo angle: "); Serial.println(gx_angle,4);
+    Serial.print("Y-gyro rate: "); Serial.print(gyro_y, 1); Serial.print(" degrees/sec "); Serial.print(" Y-Bias: "); Serial.print(gyroBias[1]); Serial.print("  Y-gryo angle: "); Serial.println(gy_angle,4);
+    Serial.print("Z-gyro rate: "); Serial.print(gyro_z, 1); Serial.print(" degrees/sec "); Serial.print(" Z-Bias: "); Serial.print(gyroBias[2]); Serial.print("  Z-gryo angle: "); Serial.println(gz_angle,4);
+
+    // Print output angles
+
+    Serial.print("X-angle: "); Serial.print(x_angle, 1); Serial.print("Pitch PWM Signal: "); Serial.println(ppm[PITCH_CHANNEL]);
+    Serial.print("Y-angle: "); Serial.print(y_angle, 1); Serial.print("Roll PWM Signal: "); Serial.println(ppm[ROLL_CHANNEL]);
+    Serial.print("Z-angle: "); Serial.print(z_angle, 1); Serial.print("Yaw PMW Siganl: "); Serial.println(ppm[YAW_CHANNEL]);
+    
+    // Print temperature in degrees Centigrade      
+    Serial.print("Temperature is ");  Serial.print(tempCelcius, 2);  Serial.println(" degrees C"); // Print T values to tenths of s degree C
+    Serial.println("");
+
+    delay(500);
+     
+}
+
+
+ISR(TIMER1_COMPA_vect){  //leave this alone
+  static boolean state = true;
+  
+  TCNT1 = 0x0000;
+  
+  if (state) {  //start pulse
+    digitalWrite(PPM_SIG_PIN, PPM_ON_STATE);
+    OCR1A = PULSE_LENGTH * 2;
+    state = false;
+  } else{  //end pulse and calculate when to start the next pulse
+    static byte cur_chan_numb;
+    static unsigned int calc_rest;
+  
+    digitalWrite(PPM_SIG_PIN, !PPM_ON_STATE);
+    state = true;
+
+    if(cur_chan_numb >= CHANNEL_NUMBER){
+      cur_chan_numb = 0;
+      calc_rest = calc_rest + PULSE_LENGTH;// 
+      OCR1A = (FRAME_LENGTH - calc_rest) * 2;
+      calc_rest = 0;
+    }
+    else{
+      OCR1A = (ppm[cur_chan_numb] - PULSE_LENGTH) * 2;
+      calc_rest = calc_rest + ppm[cur_chan_numb];
+      cur_chan_numb++;
+    }     
+  }
+  deltaCount += OCR1A + 1;
+}
